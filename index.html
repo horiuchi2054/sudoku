@@ -1,0 +1,1059 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>AR Sudoku Solver v5</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #111;
+    color: #fff;
+    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #header {
+    padding: 8px 12px;
+    background: rgba(20, 20, 20, 0.94);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    z-index: 10;
+    border-bottom: 1px solid #333;
+  }
+  #status {
+    font-size: 13px;
+    color: #0f0;
+    font-weight: bold;
+    flex: 1;
+    margin-right: 8px;
+  }
+  .btn-group {
+    display: flex;
+    gap: 6px;
+  }
+  button {
+    background: #e53935;
+    color: #fff;
+    border: none;
+    padding: 7px 11px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: bold;
+  }
+  button.secondary { background: #37474f; }
+  button.action { background: #1e88e5; }
+  #container {
+    position: relative;
+    flex: 1;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    overflow: hidden;
+  }
+  video {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0.01;
+    pointer-events: none;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    touch-action: manipulation;
+  }
+  #hint-bar {
+    position: absolute;
+    top: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(0, 0, 0, 0.78);
+    color: #fff;
+    font-size: 11px;
+    padding: 4px 12px;
+    border-radius: 12px;
+    pointer-events: none;
+    white-space: nowrap;
+  }
+  #error-box {
+    position: absolute;
+    inset: 20px;
+    background: rgba(30, 30, 30, 0.95);
+    border: 1px solid #555;
+    border-radius: 12px;
+    display: none;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    text-align: center;
+    padding: 20px;
+    z-index: 30;
+    gap: 14px;
+  }
+  #footer-bar {
+    position: absolute;
+    bottom: 18px;
+    left: 0;
+    right: 0;
+    display: flex;
+    justify-content: center;
+    gap: 12px;
+    z-index: 15;
+    pointer-events: none;
+  }
+  #footer-bar button {
+    pointer-events: auto;
+    padding: 12px 22px;
+    font-size: 15px;
+    border-radius: 24px;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.6);
+  }
+</style>
+</head>
+<body>
+
+<div id="header">
+  <div id="status">[v5] 起動準備中...</div>
+  <div class="btn-group">
+    <button class="secondary" id="btn-grid" onclick="toggleGrid()">読取表示: ON</button>
+    <button onclick="resetCache()">リセット</button>
+  </div>
+</div>
+
+<div id="container">
+  <div id="hint-bar">1回タップで+1 / 2回タップで-1（修正可）</div>
+  <video id="video" playsinline webkit-playsinline autoplay muted></video>
+  <canvas id="canvasOutput"></canvas>
+
+  <div id="error-box">
+    <div id="error-title" style="font-size:16px; font-weight:bold; color:#ff5252;">カメラを起動できません</div>
+    <div id="error-detail" style="font-size:13px; color:#ddd; line-height:1.5;"></div>
+    <button class="action" style="padding:10px 20px; font-size:14px;" onclick="retryCamera()">カメラを再起動する</button>
+  </div>
+
+  <div id="footer-bar">
+    <button class="action" id="btn-freeze" onclick="toggleFreeze()">画面を固定して解析</button>
+  </div>
+</div>
+
+<script>
+const video = document.getElementById('video');
+const canvasOutput = document.getElementById('canvasOutput');
+const ctxOutput = canvasOutput.getContext('2d', { willReadFrequently: true });
+const statusEl = document.getElementById('status');
+const errorBox = document.getElementById('error-box');
+const errorDetail = document.getElementById('error-detail');
+
+const procCanvas = document.createElement('canvas');
+const procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+const PROC_W = 450;
+let PROC_H = 600;
+
+const BOARD_SIZE = 450;
+const TPL_SIZE = 28;
+let digitTemplates = {};
+
+let voteCounts = Array.from({ length: 81 }, () => new Uint16Array(10));
+let manualOverrides = new Int8Array(81).fill(-1);
+let frameSamples = 0;
+
+let cachedInitialBoard = null;
+let cachedSolvedBoard = null;
+let showDebugOverlay = true;
+let isFrozen = false;
+let frozenFrameImage = null;
+let latestHInvFull = null;
+let loopStarted = false;
+
+let tapTimer = null;
+let lastTapCellIdx = -1;
+const DOUBLE_TAP_DELAY = 260;
+
+function toggleGrid() {
+  showDebugOverlay = !showDebugOverlay;
+  document.getElementById('btn-grid').textContent = `読取表示: ${showDebugOverlay ? 'ON' : 'OFF'}`;
+}
+
+function toggleFreeze() {
+  isFrozen = !isFrozen;
+  const btn = document.getElementById('btn-freeze');
+  if (isFrozen) {
+    const snap = document.createElement('canvas');
+    snap.width = canvasOutput.width;
+    snap.height = canvasOutput.height;
+    snap.getContext('2d').drawImage(video, 0, 0, snap.width, snap.height);
+    frozenFrameImage = snap;
+    btn.textContent = "ライブ映像に戻る";
+    btn.style.background = "#43a047";
+  } else {
+    frozenFrameImage = null;
+    btn.textContent = "画面を固定して解析";
+    btn.style.background = "#1e88e5";
+    resetCache();
+  }
+}
+
+function resetCache() {
+  cachedInitialBoard = null;
+  cachedSolvedBoard = null;
+  voteCounts = Array.from({ length: 81 }, () => new Uint16Array(10));
+  manualOverrides.fill(-1);
+  frameSamples = 0;
+  statusEl.textContent = "枠を探しています...";
+  statusEl.style.color = "#0f0";
+}
+
+function retryCamera() {
+  errorBox.style.display = 'none';
+  if (video.srcObject) {
+    video.srcObject.getTracks().forEach(t => t.stop());
+    video.srcObject = null;
+  }
+  loopStarted = false;
+  startCamera();
+}
+
+function applyCellDelta(idx, delta) {
+  const baseBoard = cachedInitialBoard || getVotedBoard();
+  for (let i = 0; i < 81; i++) {
+    if (manualOverrides[i] === -1) {
+      manualOverrides[i] = baseBoard[(i / 9) | 0][i % 9];
+    }
+  }
+
+  const curVal = manualOverrides[idx];
+  manualOverrides[idx] = (curVal + delta + 10) % 10;
+
+  cachedSolvedBoard = null;
+  cachedInitialBoard = null;
+
+  if (!isFrozen) {
+    toggleFreeze();
+  }
+}
+
+canvasOutput.addEventListener('pointerdown', (e) => {
+  if (!latestHInvFull) return;
+
+  const rect = canvasOutput.getBoundingClientRect();
+  const scale = Math.max(rect.width / canvasOutput.width, rect.height / canvasOutput.height);
+  const drawnW = canvasOutput.width * scale;
+  const drawnH = canvasOutput.height * scale;
+  const offsetX = (rect.width - drawnW) / 2;
+  const offsetY = (rect.height - drawnH) / 2;
+
+  const cx = (e.clientX - rect.left - offsetX) / scale;
+  const cy = (e.clientY - rect.top - offsetY) / scale;
+
+  const H = latestHInvFull;
+  const w = H[6] * cx + H[7] * cy + H[8];
+  const bx = (H[0] * cx + H[1] * cy + H[2]) / w;
+  const by = (H[3] * cx + H[4] * cy + H[5]) / w;
+
+  if (bx >= 0 && bx < BOARD_SIZE && by >= 0 && by < BOARD_SIZE) {
+    const c = Math.floor(bx / (BOARD_SIZE / 9));
+    const r = Math.floor(by / (BOARD_SIZE / 9));
+    const idx = r * 9 + c;
+
+    if (tapTimer !== null && lastTapCellIdx === idx) {
+      clearTimeout(tapTimer);
+      tapTimer = null;
+      lastTapCellIdx = -1;
+      applyCellDelta(idx, -1);
+    } else {
+      if (tapTimer !== null) {
+        clearTimeout(tapTimer);
+        applyCellDelta(lastTapCellIdx, 1);
+      }
+      lastTapCellIdx = idx;
+      tapTimer = setTimeout(() => {
+        tapTimer = null;
+        lastTapCellIdx = -1;
+        applyCellDelta(idx, 1);
+      }, DOUBLE_TAP_DELAY);
+    }
+  }
+});
+
+function buildDigitTemplates() {
+  const specs = [
+    { font: "bold 22px -apple-system, Helvetica Neue, sans-serif", lw: 0 },
+    { font: "500 22px -apple-system, Helvetica Neue, sans-serif", lw: 0 },
+    { font: "300 22px -apple-system, Helvetica Neue, sans-serif", lw: 0 },
+    { font: "bold 22px Georgia, Times, serif", lw: 0 },
+    { font: "400 22px Georgia, Times, serif", lw: 0 },
+    { font: "bold 22px Courier, monospace", lw: 0 },
+    { font: "600 22px Avenir, sans-serif", lw: 0.7 }
+  ];
+  const c = document.createElement('canvas');
+  c.width = TPL_SIZE;
+  c.height = TPL_SIZE;
+  const ctx = c.getContext('2d');
+
+  for (let d = 1; d <= 9; d++) {
+    digitTemplates[d] = [];
+    for (let s of specs) {
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, TPL_SIZE, TPL_SIZE);
+      ctx.fillStyle = "#fff";
+      ctx.strokeStyle = "#fff";
+      ctx.font = s.font;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      if (s.lw > 0) {
+        ctx.lineWidth = s.lw;
+        ctx.strokeText(String(d), TPL_SIZE / 2, TPL_SIZE / 2 + 1);
+      }
+      ctx.fillText(String(d), TPL_SIZE / 2, TPL_SIZE / 2 + 1);
+
+      const data = ctx.getImageData(0, 0, TPL_SIZE, TPL_SIZE).data;
+      const vec = new Float32Array(TPL_SIZE * TPL_SIZE);
+      let norm = 0;
+      for (let i = 0; i < vec.length; i++) {
+        const v = data[i * 4] > 110 ? 1.0 : 0.0;
+        vec[i] = v;
+        norm += v * v;
+      }
+      norm = Math.sqrt(norm) || 1;
+      for (let i = 0; i < vec.length; i++) vec[i] /= norm;
+      digitTemplates[d].push(vec);
+    }
+  }
+}
+
+async function startCamera() {
+  if (Object.keys(digitTemplates).length === 0) {
+    buildDigitTemplates();
+  }
+  statusEl.style.color = "#0f0";
+  statusEl.textContent = "[v5] カメラ要求中...";
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showCameraError("カメラAPIが無効です。URLが https:// で始まっているか確認してください（http:// や file:// では動きません）。");
+    return;
+  }
+
+  try {
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment" },
+        audio: false
+      });
+    } catch (e) {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: true,
+        audio: false
+      });
+    }
+
+    statusEl.textContent = "[v5] 映像待機中...";
+    video.srcObject = stream;
+    video.play().catch(() => {});
+
+    const beginProcessing = () => {
+      if (loopStarted) return;
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        loopStarted = true;
+        canvasOutput.width = video.videoWidth;
+        canvasOutput.height = video.videoHeight;
+        PROC_H = Math.round(PROC_W * (video.videoHeight / video.videoWidth));
+        procCanvas.width = PROC_W;
+        procCanvas.height = PROC_H;
+        statusEl.textContent = "枠を探しています...";
+        requestAnimationFrame(processFrame);
+      }
+    };
+
+    video.addEventListener('loadedmetadata', beginProcessing, { once: true });
+    video.addEventListener('playing', beginProcessing, { once: true });
+
+    let attempts = 0;
+    const poll = setInterval(() => {
+      beginProcessing();
+      if (loopStarted || ++attempts > 40) {
+        clearInterval(poll);
+        if (!loopStarted) {
+          showCameraError("カメラ映像の開始がタイムアウトしました。「カメラを再起動する」を押してください。");
+        }
+      }
+    }, 100);
+
+  } catch (err) {
+    showCameraError(
+      "エラー: " + err.name + "\n" +
+      "Safariのアドレスバー左のアイコン、またはiPhoneの「設定 ＞ Safari ＞ カメラ」を「許可」にしてください。"
+    );
+  }
+}
+
+function showCameraError(msg) {
+  statusEl.style.color = "#ff5252";
+  statusEl.textContent = "[v5] カメラ起動エラー";
+  errorDetail.innerText = msg;
+  errorBox.style.display = "flex";
+}
+
+function adaptiveThreshold(gray, w, h, radiusRatio = 20, offsetC = 11) {
+  const integral = new Uint32Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    for (let x = 0; x < w; x++) {
+      rowSum += gray[y * w + x];
+      integral[(y + 1) * (w + 1) + (x + 1)] = integral[y * (w + 1) + (x + 1)] + rowSum;
+    }
+  }
+  const bin = new Uint8Array(w * h);
+  const r = Math.max(6, Math.floor(w / radiusRatio));
+
+  for (let y = 0; y < h; y++) {
+    const y1 = Math.max(0, y - r);
+    const y2 = Math.min(h - 1, y + r);
+    for (let x = 0; x < w; x++) {
+      const x1 = Math.max(0, x - r);
+      const x2 = Math.min(w - 1, x + r);
+      const count = (x2 - x1 + 1) * (y2 - y1 + 1);
+      const sum = integral[(y2 + 1) * (w + 1) + (x2 + 1)]
+                - integral[y1 * (w + 1) + (x2 + 1)]
+                - integral[(y2 + 1) * (w + 1) + x1]
+                + integral[y1 * (w + 1) + x1];
+      bin[y * w + x] = (gray[y * w + x] * count < sum - offsetC * count) ? 1 : 0;
+    }
+  }
+  return bin;
+}
+
+function findBoardCorners(bin, w, h) {
+  const visited = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h);
+  let bestPixels = null;
+  let maxScore = 0;
+  const minArea = (w * h) * 0.05;
+
+  for (let y = 2; y < h - 2; y += 2) {
+    for (let x = 2; x < w - 2; x += 2) {
+      const idx = y * w + x;
+      if (bin[idx] === 1 && visited[idx] === 0) {
+        let sp = 0;
+        stack[sp++] = idx;
+        visited[idx] = 1;
+        let pixels = [];
+        let minX = w, maxX = 0, minY = h, maxY = 0;
+
+        while (sp > 0) {
+          const curr = stack[--sp];
+          const cx = curr % w;
+          const cy = (curr / w) | 0;
+          pixels.push(cx, cy);
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = cy + dy;
+            if (ny < 0 || ny >= h) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = cx + dx;
+              if (nx < 0 || nx >= w) continue;
+              const nIdx = ny * w + nx;
+              if (bin[nIdx] === 1 && visited[nIdx] === 0) {
+                visited[nIdx] = 1;
+                stack[sp++] = nIdx;
+              }
+            }
+          }
+        }
+
+        const bw = maxX - minX;
+        const bh = maxY - minY;
+        const bboxArea = bw * bh;
+        const aspect = bw / (bh || 1);
+        if (bboxArea > minArea && aspect > 0.7 && aspect < 1.4 && bboxArea > maxScore) {
+          maxScore = bboxArea;
+          bestPixels = pixels;
+        }
+      }
+    }
+  }
+
+  if (!bestPixels) return null;
+
+  let tl = { x: 0, y: 0 }, tr = { x: 0, y: 0 }, br = { x: 0, y: 0 }, bl = { x: 0, y: 0 };
+  let minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity;
+
+  for (let i = 0; i < bestPixels.length; i += 2) {
+    const x = bestPixels[i];
+    const y = bestPixels[i + 1];
+    const sum = x + y;
+    const diff = y - x;
+    if (sum < minSum) { minSum = sum; tl = { x, y }; }
+    if (sum > maxSum) { maxSum = sum; br = { x, y }; }
+    if (diff < minDiff) { minDiff = diff; tr = { x, y }; }
+    if (diff > maxDiff) { maxDiff = diff; bl = { x, y }; }
+  }
+  return [tl, tr, br, bl];
+}
+
+function getHomography(src, dst) {
+  const A = [];
+  const b = [];
+  for (let i = 0; i < 4; i++) {
+    const x = src[i].x, y = src[i].y;
+    const u = dst[i].x, v = dst[i].y;
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]);
+    b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]);
+    b.push(v);
+  }
+  const n = 8;
+  for (let i = 0; i < n; i++) {
+    let maxRow = i;
+    for (let k = i + 1; k < n; k++) {
+      if (Math.abs(A[k][i]) > Math.abs(A[maxRow][i])) maxRow = k;
+    }
+    [A[i], A[maxRow]] = [A[maxRow], A[i]];
+    [b[i], b[maxRow]] = [b[maxRow], b[i]];
+    for (let k = i + 1; k < n; k++) {
+      const c = -A[k][i] / A[i][i];
+      for (let j = i; j < n; j++) A[k][j] += c * A[i][j];
+      b[k] += c * b[i];
+    }
+  }
+  const h = new Array(9);
+  for (let i = n - 1; i >= 0; i--) {
+    let sum = b[i];
+    for (let j = i + 1; j < n; j++) sum -= A[i][j] * h[j];
+    h[i] = sum / A[i][i];
+  }
+  h[8] = 1;
+  return h;
+}
+
+function countEnclosedHoles(binBoard, sx, sy, box) {
+  const w = box.bw + 2;
+  const h = box.bh + 2;
+  const grid = new Uint8Array(w * h);
+
+  for (let y = 0; y < box.bh; y++) {
+    for (let x = 0; x < box.bw; x++) {
+      grid[(y + 1) * w + (x + 1)] = binBoard[(sy + box.minY + y) * BOARD_SIZE + (sx + box.minX + x)];
+    }
+  }
+
+  const visited = new Uint8Array(w * h);
+  const stack = new Int16Array(w * h);
+  let whiteComponents = 0;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (grid[idx] === 0 && visited[idx] === 0) {
+        whiteComponents++;
+        let sp = 0;
+        stack[sp++] = idx;
+        visited[idx] = 1;
+        let area = 0;
+
+        while (sp > 0) {
+          const curr = stack[--sp];
+          area++;
+          const cx = curr % w;
+          const cy = (curr / w) | 0;
+          const dirs = [[-1,0],[1,0],[0,-1],[0,1]];
+          for (let [dx, dy] of dirs) {
+            const nx = cx + dx, ny = cy + dy;
+            if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+              const nIdx = ny * w + nx;
+              if (grid[nIdx] === 0 && visited[nIdx] === 0) {
+                visited[nIdx] = 1;
+                stack[sp++] = nIdx;
+              }
+            }
+          }
+        }
+        if (whiteComponents > 1 && area < 3) {
+          whiteComponents--;
+        }
+      }
+    }
+  }
+  return Math.max(0, whiteComponents - 1);
+}
+
+function recognizeCell(binBoard, r, c) {
+  const cellW = BOARD_SIZE / 9;
+  const margin = Math.floor(cellW * 0.15);
+  const sx = Math.floor(c * cellW) + margin;
+  const sy = Math.floor(r * cellW) + margin;
+  const ew = Math.floor(cellW) - margin * 2;
+  const eh = Math.floor(cellW) - margin * 2;
+  const midX = ew / 2;
+  const midY = eh / 2;
+
+  const visited = new Uint8Array(ew * eh);
+  const stack = new Int16Array(ew * eh);
+  let bestBox = null;
+  let bestComponentScore = 0;
+
+  for (let y = 1; y < eh - 1; y++) {
+    for (let x = 1; x < ew - 1; x++) {
+      const idx = y * ew + x;
+      if (binBoard[(sy + y) * BOARD_SIZE + (sx + x)] === 1 && visited[idx] === 0) {
+        let sp = 0;
+        stack[sp++] = idx;
+        visited[idx] = 1;
+        let count = 0;
+        let sumX = 0, sumY = 0;
+        let minX = ew, maxX = 0, minY = eh, maxY = 0;
+
+        while (sp > 0) {
+          const curr = stack[--sp];
+          const cx = curr % ew;
+          const cy = (curr / ew) | 0;
+          count++;
+          sumX += cx;
+          sumY += cy;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = cy + dy;
+            if (ny < 0 || ny >= eh) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = cx + dx;
+              if (nx < 0 || nx >= ew) continue;
+              const nIdx = ny * ew + nx;
+              if (binBoard[(sy + ny) * BOARD_SIZE + (sx + nx)] === 1 && visited[nIdx] === 0) {
+                visited[nIdx] = 1;
+                stack[sp++] = nIdx;
+              }
+            }
+          }
+        }
+
+        const bw = maxX - minX + 1;
+        const bh = maxY - minY + 1;
+        const centX = sumX / count;
+        const centY = sumY / count;
+        const distFromCenter = Math.hypot(centX - midX, centY - midY);
+
+        if (bh >= eh * 0.40 && bw <= ew * 0.85 && bw >= 2 && distFromCenter < ew * 0.35) {
+          const compScore = count / (1 + distFromCenter * 0.15);
+          if (compScore > bestComponentScore) {
+            bestComponentScore = compScore;
+            bestBox = { minX, maxX, minY, maxY, bw, bh, count };
+          }
+        }
+      }
+    }
+  }
+
+  if (!bestBox || bestBox.count < (ew * eh) * 0.03) {
+    return 0;
+  }
+
+  const aspectRatio = bestBox.bw / bestBox.bh;
+  const holes = countEnclosedHoles(binBoard, sx, sy, bestBox);
+
+  let bottomRowFg = 0;
+  const botRows = Math.max(2, Math.floor(bestBox.bh * 0.18));
+  for (let y = bestBox.bh - botRows; y < bestBox.bh; y++) {
+    for (let x = 0; x < bestBox.bw; x++) {
+      if (binBoard[(sy + bestBox.minY + y) * BOARD_SIZE + (sx + bestBox.minX + x)] === 1) bottomRowFg++;
+    }
+  }
+  const bottomDensity = bottomRowFg / (botRows * bestBox.bw);
+
+  let bottomRightFg = 0;
+  const brH = Math.max(2, Math.floor(bestBox.bh * 0.25));
+  const brW = Math.max(2, Math.floor(bestBox.bw * 0.45));
+  for (let y = bestBox.bh - brH; y < bestBox.bh; y++) {
+    for (let x = bestBox.bw - brW; x < bestBox.bw; x++) {
+      if (binBoard[(sy + bestBox.minY + y) * BOARD_SIZE + (sx + bestBox.minX + x)] === 1) bottomRightFg++;
+    }
+  }
+  const bottomRightDensity = bottomRightFg / (brH * brW);
+
+  let leftSideFg = 0;
+  const leftW = Math.max(2, Math.floor(bestBox.bw * 0.30));
+  for (let y = Math.floor(bestBox.bh * 0.15); y < Math.floor(bestBox.bh * 0.85); y++) {
+    for (let x = 0; x < leftW; x++) {
+      if (binBoard[(sy + bestBox.minY + y) * BOARD_SIZE + (sx + bestBox.minX + x)] === 1) leftSideFg++;
+    }
+  }
+  const leftSideDensity = leftSideFg / (Math.max(1, Math.floor(bestBox.bh * 0.70)) * leftW);
+
+  const vec = new Float32Array(TPL_SIZE * TPL_SIZE);
+  const targetH = 20;
+  const scale = targetH / bestBox.bh;
+  const targetW = Math.max(3, Math.min(22, Math.round(bestBox.bw * scale)));
+  const offX = Math.floor((TPL_SIZE - targetW) / 2);
+  const offY = Math.floor((TPL_SIZE - targetH) / 2);
+
+  let norm = 0;
+  for (let ty = 0; ty < targetH; ty++) {
+    const fy = (ty + 0.5) / scale - 0.5;
+    const y0 = Math.max(0, Math.min(bestBox.bh - 1, Math.floor(fy)));
+    const y1 = Math.min(bestBox.bh - 1, y0 + 1);
+    const wy = fy - y0;
+
+    for (let tx = 0; tx < targetW; tx++) {
+      const fx = (tx + 0.5) / scale - 0.5;
+      const x0 = Math.max(0, Math.min(bestBox.bw - 1, Math.floor(fx)));
+      const x1 = Math.min(bestBox.bw - 1, x0 + 1);
+      const wx = fx - x0;
+
+      const v00 = binBoard[(sy + bestBox.minY + y0) * BOARD_SIZE + (sx + bestBox.minX + x0)];
+      const v10 = binBoard[(sy + bestBox.minY + y0) * BOARD_SIZE + (sx + bestBox.minX + x1)];
+      const v01 = binBoard[(sy + bestBox.minY + y1) * BOARD_SIZE + (sx + bestBox.minX + x0)];
+      const v11 = binBoard[(sy + bestBox.minY + y1) * BOARD_SIZE + (sx + bestBox.minX + x1)];
+
+      const v = (v00 * (1 - wx) + v10 * wx) * (1 - wy) + (v01 * (1 - wx) + v11 * wx) * wy;
+      vec[(offY + ty) * TPL_SIZE + (offX + tx)] = v;
+      norm += v * v;
+    }
+  }
+  norm = Math.sqrt(norm) || 1;
+  for (let i = 0; i < vec.length; i++) vec[i] /= norm;
+
+  if (aspectRatio < 0.40 && holes === 0) {
+    return 1;
+  }
+
+  let bestDigit = 0;
+  let bestScore = 0.40;
+
+  for (let d = 1; d <= 9; d++) {
+    let top1 = 0, top2 = 0;
+    for (let tpl of digitTemplates[d]) {
+      let dot = 0;
+      for (let i = 0; i < vec.length; i++) dot += vec[i] * tpl[i];
+      if (dot > top1) {
+        top2 = top1;
+        top1 = dot;
+      } else if (dot > top2) {
+        top2 = dot;
+      }
+    }
+    let score = top1 * 0.65 + top2 * 0.35;
+
+    if (d === 1) {
+      if (aspectRatio < 0.48 && holes === 0) score += 0.16;
+      else if (aspectRatio > 0.56) score -= 0.18;
+      if (holes >= 1) score -= 0.15;
+    }
+    if (d === 3) {
+      if (aspectRatio < 0.46) score -= 0.22;
+      else if (holes === 0 && leftSideDensity < 0.35 && aspectRatio >= 0.48) score += 0.08;
+      else if (holes >= 2) score -= 0.18;
+    }
+    if (d === 2) {
+      if (bottomDensity > 0.48 && bottomRightDensity > 0.38) score += 0.08;
+      else if (bottomRightDensity < 0.22) score -= 0.12;
+    }
+    if (d === 7) {
+      if (bottomRightDensity < 0.25 && bottomDensity < 0.42) score += 0.08;
+      else if (bottomDensity > 0.55 && bottomRightDensity > 0.45) score -= 0.14;
+    }
+    if (d === 8) {
+      if (holes >= 2) score += 0.12;
+      else if (holes === 0 && leftSideDensity < 0.32) score -= 0.16;
+    }
+    if ((d === 6 || d === 9) && holes === 1) score += 0.05;
+    if (d === 5 && holes >= 1) score -= 0.10;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestDigit = d;
+    }
+  }
+  return bestDigit;
+}
+
+function getVotedBoard() {
+  const board = Array.from({ length: 9 }, () => Array(9).fill(0));
+  for (let i = 0; i < 81; i++) {
+    const r = (i / 9) | 0;
+    const c = i % 9;
+    if (manualOverrides[i] !== -1) {
+      board[r][c] = manualOverrides[i];
+      continue;
+    }
+    let bestD = 0;
+    let maxV = 0;
+    for (let d = 0; d <= 9; d++) {
+      if (voteCounts[i][d] > maxV) {
+        maxV = voteCounts[i][d];
+        bestD = d;
+      }
+    }
+    board[r][c] = bestD;
+  }
+  return board;
+}
+
+function isSafe(board, r, c, num) {
+  for (let i = 0; i < 9; i++) {
+    if (board[r][i] === num || board[i][c] === num) return false;
+  }
+  const br = Math.floor(r / 3) * 3, bc = Math.floor(c / 3) * 3;
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      if (board[br + i][bc + j] === num) return false;
+    }
+  }
+  return true;
+}
+
+function checkBoardStatus(board) {
+  let count = 0;
+  let conflicts = [];
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      const v = board[r][c];
+      if (v !== 0) {
+        count++;
+        board[r][c] = 0;
+        const ok = isSafe(board, r, c, v);
+        board[r][c] = v;
+        if (!ok) {
+          conflicts.push({ r, c, v });
+        }
+      }
+    }
+  }
+  if (conflicts.length > 0) {
+    const first = conflicts[0];
+    return { valid: false, reason: `重複(${first.r+1}行${first.c+1}列の${first.v})`, count, conflicts };
+  }
+  if (count < 17) return { valid: false, reason: `数字読取中(${count}/17個以上)`, count, conflicts: [] };
+  return { valid: true, reason: "OK", count, conflicts: [] };
+}
+
+function solveSudoku(board) {
+  let steps = 0;
+  function backtrack() {
+    if (++steps > 60000) return false;
+    let minOpts = 10, bestR = -1, bestC = -1;
+    for (let r = 0; r < 9; r++) {
+      for (let c = 0; c < 9; c++) {
+        if (board[r][c] === 0) {
+          let opts = 0;
+          for (let n = 1; n <= 9; n++) if (isSafe(board, r, c, n)) opts++;
+          if (opts === 0) return false;
+          if (opts < minOpts) { minOpts = opts; bestR = r; bestC = c; }
+        }
+      }
+    }
+    if (bestR === -1) return true;
+    for (let n = 1; n <= 9; n++) {
+      if (isSafe(board, bestR, bestC, n)) {
+        board[bestR][bestC] = n;
+        if (backtrack()) return true;
+        board[bestR][bestC] = 0;
+      }
+    }
+    return false;
+  }
+  return backtrack();
+}
+
+function drawRecognizedDigits(board, H_fwd, cellW, fontSize) {
+  if (!showDebugOverlay) return;
+  const debugSize = Math.max(13, Math.round(fontSize * 0.72));
+  ctxOutput.font = `900 ${debugSize}px -apple-system, sans-serif`;
+  ctxOutput.textAlign = "right";
+  ctxOutput.textBaseline = "bottom";
+
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      const idx = r * 9 + c;
+      if (board[r][c] !== 0) {
+        const bx = (c + 0.94) * cellW;
+        const by = (r + 0.95) * cellW;
+        const w = H_fwd[6] * bx + H_fwd[7] * by + H_fwd[8];
+        const px = (H_fwd[0] * bx + H_fwd[1] * by + H_fwd[2]) / w;
+        const py = (H_fwd[3] * bx + H_fwd[4] * by + H_fwd[5]) / w;
+
+        ctxOutput.strokeStyle = "rgba(255, 255, 255, 0.95)";
+        ctxOutput.lineWidth = 3.5;
+        ctxOutput.strokeText(String(board[r][c]), px, py);
+
+        ctxOutput.fillStyle = manualOverrides[idx] !== -1 ? "#1B5E20" : "#0D47A1";
+        ctxOutput.fillText(String(board[r][c]), px, py);
+      }
+    }
+  }
+}
+
+function processFrame() {
+  const outW = canvasOutput.width;
+  const outH = canvasOutput.height;
+  const sourceImage = (isFrozen && frozenFrameImage) ? frozenFrameImage : video;
+
+  ctxOutput.drawImage(sourceImage, 0, 0, outW, outH);
+  procCtx.drawImage(sourceImage, 0, 0, PROC_W, PROC_H);
+
+  const imgData = procCtx.getImageData(0, 0, PROC_W, PROC_H).data;
+  const gray = new Uint8Array(PROC_W * PROC_H);
+  for (let i = 0; i < gray.length; i++) {
+    gray[i] = (imgData[i * 4] * 77 + imgData[i * 4 + 1] * 150 + imgData[i * 4 + 2] * 29) >> 8;
+  }
+  const bin = adaptiveThreshold(gray, PROC_W, PROC_H, 20, 11);
+  const corners = findBoardCorners(bin, PROC_W, PROC_H);
+
+  if (corners) {
+    const scaleX = outW / PROC_W;
+    const scaleY = outH / PROC_H;
+    const fullCorners = corners.map(p => ({ x: p.x * scaleX, y: p.y * scaleY }));
+
+    ctxOutput.strokeStyle = "#00FF00";
+    ctxOutput.lineWidth = 4;
+    ctxOutput.beginPath();
+    ctxOutput.moveTo(fullCorners[0].x, fullCorners[0].y);
+    for (let i = 1; i < 4; i++) ctxOutput.lineTo(fullCorners[i].x, fullCorners[i].y);
+    ctxOutput.closePath();
+    ctxOutput.stroke();
+
+    const dstCorners = [
+      { x: 0, y: 0 },
+      { x: BOARD_SIZE, y: 0 },
+      { x: BOARD_SIZE, y: BOARD_SIZE },
+      { x: 0, y: BOARD_SIZE }
+    ];
+    const H_fwd = getHomography(dstCorners, fullCorners);
+    latestHInvFull = getHomography(fullCorners, dstCorners);
+
+    const cellW = BOARD_SIZE / 9;
+    const topWidth = Math.hypot(fullCorners[1].x - fullCorners[0].x, fullCorners[1].y - fullCorners[0].y);
+    const fontSize = Math.max(16, Math.round((topWidth / 9) * 0.68));
+
+    if (!cachedSolvedBoard) {
+      if (!isFrozen || frameSamples === 0) {
+        const H_inv = getHomography(dstCorners, corners);
+        const warpedGray = new Uint8Array(BOARD_SIZE * BOARD_SIZE);
+        for (let y = 0; y < BOARD_SIZE; y++) {
+          for (let x = 0; x < BOARD_SIZE; x++) {
+            const w = H_inv[6] * x + H_inv[7] * y + H_inv[8];
+            const sx = Math.round((H_inv[0] * x + H_inv[1] * y + H_inv[2]) / w);
+            const sy = Math.round((H_inv[3] * x + H_inv[4] * y + H_inv[5]) / w);
+            if (sx >= 0 && sx < PROC_W && sy >= 0 && sy < PROC_H) {
+              warpedGray[y * BOARD_SIZE + x] = gray[sy * PROC_W + sx];
+            }
+          }
+        }
+        const warpedBin = adaptiveThreshold(warpedGray, BOARD_SIZE, BOARD_SIZE, 18, 12);
+
+        if (frameSamples > 15 && !isFrozen) {
+          for (let i = 0; i < 81; i++) {
+            for (let d = 0; d <= 9; d++) voteCounts[i][d] >>= 1;
+          }
+          frameSamples = 8;
+        }
+
+        for (let r = 0; r < 9; r++) {
+          for (let c = 0; c < 9; c++) {
+            const d = recognizeCell(warpedBin, r, c);
+            voteCounts[r * 9 + c][d]++;
+          }
+        }
+        frameSamples++;
+      }
+
+      const votedBoard = getVotedBoard();
+      const check = checkBoardStatus(votedBoard);
+
+      if (check.conflicts.length > 0) {
+        ctxOutput.fillStyle = "rgba(255, 214, 0, 0.45)";
+        for (let conf of check.conflicts) {
+          const pts = [
+            { x: conf.c * cellW, y: conf.r * cellW },
+            { x: (conf.c + 1) * cellW, y: conf.r * cellW },
+            { x: (conf.c + 1) * cellW, y: (conf.r + 1) * cellW },
+            { x: conf.c * cellW, y: (conf.r + 1) * cellW }
+          ].map(p => {
+            const w = H_fwd[6] * p.x + H_fwd[7] * p.y + H_fwd[8];
+            return {
+              x: (H_fwd[0] * p.x + H_fwd[1] * p.y + H_fwd[2]) / w,
+              y: (H_fwd[3] * p.x + H_fwd[4] * p.y + H_fwd[5]) / w
+            };
+          });
+          ctxOutput.beginPath();
+          ctxOutput.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < 4; i++) ctxOutput.lineTo(pts[i].x, pts[i].y);
+          ctxOutput.closePath();
+          ctxOutput.fill();
+        }
+      }
+
+      drawRecognizedDigits(votedBoard, H_fwd, cellW, fontSize);
+
+      if (!check.valid) {
+        statusEl.style.color = "#FFD54F";
+        statusEl.textContent = `${check.reason} (1回:+1 / 2回:-1)`;
+      } else {
+        statusEl.style.color = "#0f0";
+        statusEl.textContent = `解析中... (読取数: ${check.count}個)`;
+        if (frameSamples >= 3 || isFrozen) {
+          let copy = votedBoard.map(r => [...r]);
+          if (solveSudoku(copy)) {
+            cachedInitialBoard = votedBoard;
+            cachedSolvedBoard = copy;
+            statusEl.textContent = "解答完了！（誤りはタップ修正可）";
+            statusEl.style.color = "#ff5252";
+          } else {
+            statusEl.style.color = "#ff5252";
+            statusEl.textContent = "誤認識あり：1回:+1 / 2回:-1";
+          }
+        }
+      }
+    }
+
+    if (cachedSolvedBoard) {
+      drawRecognizedDigits(cachedInitialBoard, H_fwd, cellW, fontSize);
+
+      ctxOutput.font = `bold ${fontSize}px -apple-system, sans-serif`;
+      ctxOutput.fillStyle = "#FF1744";
+      ctxOutput.textAlign = "center";
+      ctxOutput.textBaseline = "middle";
+
+      for (let r = 0; r < 9; r++) {
+        for (let c = 0; c < 9; c++) {
+          if (cachedInitialBoard[r][c] === 0) {
+            const bx = (c + 0.5) * cellW;
+            const by = (r + 0.5) * cellW;
+            const w = H_fwd[6] * bx + H_fwd[7] * by + H_fwd[8];
+            const px = (H_fwd[0] * bx + H_fwd[1] * by + H_fwd[2]) / w;
+            const py = (H_fwd[3] * bx + H_fwd[4] * by + H_fwd[5]) / w;
+
+            ctxOutput.strokeStyle = "rgba(255,255,255,0.92)";
+            ctxOutput.lineWidth = 3.5;
+            ctxOutput.strokeText(String(cachedSolvedBoard[r][c]), px, py);
+            ctxOutput.fillText(String(cachedSolvedBoard[r][c]), px, py);
+          }
+        }
+      }
+    }
+  } else if (!cachedSolvedBoard) {
+    latestHInvFull = null;
+    statusEl.textContent = "数独の枠にカメラを向けてください";
+    statusEl.style.color = "#0f0";
+  }
+
+  requestAnimationFrame(processFrame);
+}
+
+startCamera();
+</script>
+</body>
+</html>
